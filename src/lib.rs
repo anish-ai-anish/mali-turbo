@@ -29,6 +29,34 @@ const GL_FRAGMENT_SHADER_DERIVATIVE_HINT: u32 = 0x8B8B;
 const GL_LINEAR_MIPMAP_LINEAR: u32 = 0x2703;
 const GL_LINEAR_MIPMAP_NEAREST: u32 = 0x2701;
 
+// ELF64 layouts.  libc on Android does not export Dyn/Rela/Sym, so they are
+// declared locally with the exact System V ABI layouts.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Dyn {
+    d_tag: i64,
+    d_un: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Rela {
+    r_offset: u64,
+    r_info: u64,
+    r_addend: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Sym {
+    st_name: u32,
+    st_info: u8,
+    st_other: u8,
+    st_shndx: u16,
+    st_value: u64,
+    st_size: u64,
+}
+
 // ELF constants used for the in-memory GOT walk.
 const PT_DYNAMIC: u32 = 2;
 const DT_NULL: i64 = 0;
@@ -295,8 +323,8 @@ unsafe fn read_dynamic(module: &ModuleInfo) -> Option<DynamicInfo> {
         if segment.p_type != PT_DYNAMIC {
             continue;
         }
-        let dynamic = (module.base + segment.p_vaddr as usize) as *const libc::Elf64_Dyn;
-        let count = segment.p_memsz as usize / core::mem::size_of::<libc::Elf64_Dyn>();
+        let dynamic = (module.base + segment.p_vaddr as usize) as *const Elf64Dyn;
+        let count = segment.p_memsz as usize / core::mem::size_of::<Elf64Dyn>();
 
         let mut info = DynamicInfo {
             jmprel: 0,
@@ -390,10 +418,10 @@ unsafe fn scan_relocations(
     if table_address == 0 || table_size == 0 {
         return;
     }
-    let entry_size = core::mem::size_of::<libc::Elf64_Rela>();
+    let entry_size = core::mem::size_of::<Elf64Rela>();
     let count = table_size / entry_size;
-    let relocations = table_address as *const libc::Elf64_Rela;
-    let symbols = dynamic.symtab as *const libc::Elf64_Sym;
+    let relocations = table_address as *const Elf64Rela;
+    let symbols = dynamic.symtab as *const Elf64Sym;
     let strings = dynamic.strtab as *const u8;
 
     for i in 0..count {
