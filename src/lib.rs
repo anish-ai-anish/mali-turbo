@@ -34,16 +34,8 @@ const GL_GENERATE_MIPMAP_HINT: u32 = 0x8192;
 const GL_FRAGMENT_SHADER_DERIVATIVE_HINT: u32 = 0x8B8B;
 const GL_LINEAR_MIPMAP_LINEAR: u32 = 0x2703;
 const GL_LINEAR_MIPMAP_NEAREST: u32 = 0x2701;
-const GL_DITHER: u32 = 0x0BD0;
-const GL_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FE;
 
-// Framebuffer invalidation enums (zero visual loss on tile-based Mali GPUs).
-const GL_DEPTH_BUFFER_BIT: u32 = 0x0100;
-const GL_STENCIL_BUFFER_BIT: u32 = 0x0400;
-const GL_DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
-const GL_FRAMEBUFFER: u32 = 0x8D40;
-const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
-const GL_STENCIL_ATTACHMENT: u32 = 0x8D20;
+// No synchronous GL queries: the GPU command queue stays fully asynchronous.
 
 // Threshold-based RAM guard.
 const MEM_AVAILABLE_THRESHOLD_KB: u64 = 650_000;
@@ -95,28 +87,23 @@ const R_AARCH64_GLOB_DAT: u64 = 1025;
 // Native signatures of the functions we redirect.
 type EglSwapIntervalFn = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type EglSwapBuffersFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+type EglGetProcAddressFn = unsafe extern "C" fn(*const libc::c_char) -> *mut c_void;
 type GlEnableFn = unsafe extern "C" fn(u32);
 type GlHintFn = unsafe extern "C" fn(u32, u32);
-type GlClearFn = unsafe extern "C" fn(u32);
 type GlTexParameteriFn = unsafe extern "C" fn(u32, u32, i32);
 type GlTexSubImage2DFn = unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
 type GlBufferSubDataFn = unsafe extern "C" fn(u32, isize, isize, *const c_void);
-type GlInvalidateFramebufferFn = unsafe extern "C" fn(u32, i32, *const u32);
-type GlGetIntegervFn = unsafe extern "C" fn(u32, *mut i32);
 type MallocTrimFn = unsafe extern "C" fn(usize) -> i32;
 
 // Real (pre-hook) implementations, published only once a GOT slot is armed.
 static ORIG_SWAP_INTERVAL: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SWAP_BUFFERS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_PROC_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GL_ENABLE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GL_HINT: AtomicUsize = AtomicUsize::new(0);
-static ORIG_GL_CLEAR: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GL_TEX_PARAMETERI: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TEX_SUB_IMAGE_2D: AtomicUsize = AtomicUsize::new(0);
 static ORIG_BUFFER_SUB_DATA: AtomicUsize = AtomicUsize::new(0);
-static GL_INVALIDATE_FRAMEBUFFER: AtomicUsize = AtomicUsize::new(0);
-static GL_GET_INTEGERV: AtomicUsize = AtomicUsize::new(0);
-static LAST_SWAP_DISPLAY: AtomicUsize = AtomicUsize::new(0);
 static PINNING_LOGGED: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
@@ -131,7 +118,7 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jni::sys::jint 
             .with_tag("MaliTurbo"),
     );
 
-    info!("JNI_OnLoad: MaliTurbo v3 initializing (GOT/PLT mode, big-core pinning)");
+    info!("JNI_OnLoad: MaliTurbo v4 initializing (GOT + eglGetProcAddress, async GL)");
 
     match std::thread::Builder::new()
         .name("mali-turbo".to_string())
@@ -195,12 +182,14 @@ unsafe extern "C" fn hook_swap_interval(dpy: *mut c_void, _interval: i32) -> i32
     }
     let original: EglSwapIntervalFn =
         core::mem::transmute::<*const c_void, EglSwapIntervalFn>(addr as *const c_void);
-    original(dpy, 0)
+    // 1 = standard 60 Hz sync.  Interval 0 triggers Android 10 SurfaceFlinger
+    // half-rate (30 FPS) fallback on Mali-G52; never force 0 here.
+    original(dpy, 1)
 }
 
 unsafe extern "C" fn hook_gl_enable(cap: u32) {
-    if cap == GL_MULTISAMPLE || cap == GL_DITHER {
-        return; // MSAA and dithering waste tile-buffer bandwidth; no visual loss
+    if cap == GL_MULTISAMPLE {
+        return; // hardware MSAA wastes Mali-G52 tile-buffer bandwidth
     }
     let addr = ORIG_GL_ENABLE.load(Ordering::Acquire);
     if addr == 0 {
@@ -234,17 +223,16 @@ unsafe extern "C" fn hook_gl_tex_parameteri(target: u32, pname: u32, param: i32)
         core::mem::transmute::<*const c_void, GlTexParameteriFn>(addr as *const c_void);
     let adjusted = if param as u32 == GL_LINEAR_MIPMAP_LINEAR {
         GL_LINEAR_MIPMAP_NEAREST as i32
-    } else if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && param > 1 {
-        1
     } else {
         param
     };
     original(target, pname, adjusted);
 }
 
-/// Pin the calling render thread to the Helio G80 Cortex-A75 big cores
-/// (CPU 6 and 7), clamped to the number of CPUs the kernel reports.
-unsafe fn pin_current_thread_to_big_cores() {
+/// Pin the render thread to CPUs 4-7 (two Cortex-A75 big cores plus two
+/// upper Cortex-A55 cores) so SurfaceFlinger and game logic do not starve
+/// it, while leaving the remaining efficiency cores to system threads.
+unsafe fn pin_current_thread_to_fast_cores() {
     let configured = libc::sysconf(libc::_SC_NPROCESSORS_CONF);
     if configured <= 0 {
         return;
@@ -252,7 +240,7 @@ unsafe fn pin_current_thread_to_big_cores() {
     let maximum = configured as usize;
     let mut set: libc::cpu_set_t = core::mem::zeroed();
     let mut selected = false;
-    for cpu in [6usize, 7usize] {
+    for cpu in [4usize, 5usize, 6usize, 7usize] {
         if cpu < maximum {
             libc::CPU_SET(cpu, &mut set);
             selected = true;
@@ -263,39 +251,26 @@ unsafe fn pin_current_thread_to_big_cores() {
     }
     let set_size = core::mem::size_of::<libc::cpu_set_t>();
     if libc::sched_setaffinity(0, set_size, &set) != 0 {
-        warn!("sched_setaffinity to big cores failed");
+        warn!("sched_setaffinity to CPUs 4-7 failed");
     }
-    if libc::setpriority(libc::PRIO_PROCESS, 0, -8) != 0 {
+    if libc::setpriority(libc::PRIO_PROCESS, 0, -4) != 0 {
         // Negative nice requires CAP_SYS_NICE; failure is harmless.
         let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 0);
     }
     if !PINNING_LOGGED.swap(true, Ordering::AcqRel) {
-        info!("Pinned render thread to Cortex-A75 big cores");
+        info!("Pinned render thread to CPUs 4-7 (big + upper efficiency cores, nice -4)");
     }
 }
 
-/// eglSwapBuffers: one-time big-core pin + per-display VSync enforcement.
+/// eglSwapBuffers: one-time CPU affinity/nice adjustment, then a direct
+/// forward.  No eglSwapInterval call here - VSync is handled by its own hook.
 unsafe extern "C" fn hook_swap_buffers(dpy: *mut c_void, surface: *mut c_void) -> i32 {
     PINNED.with(|pinned| {
         if !pinned.get() {
             pinned.set(true);
-            pin_current_thread_to_big_cores();
+            pin_current_thread_to_fast_cores();
         }
     });
-
-    // Surface recreation can silently restore VSync to 1; re-enforce 0 once
-    // for every distinct EGLDisplay we observe.
-    let display = dpy as usize;
-    if display != 0 && LAST_SWAP_DISPLAY.load(Ordering::Acquire) != display {
-        let interval_address = ORIG_SWAP_INTERVAL.load(Ordering::Acquire);
-        if interval_address != 0 {
-            let swap_interval: EglSwapIntervalFn = core::mem::transmute::<*const c_void, EglSwapIntervalFn>(
-                interval_address as *const c_void,
-            );
-            swap_interval(dpy, 0);
-            LAST_SWAP_DISPLAY.store(display, Ordering::Release);
-        }
-    }
 
     let addr = ORIG_SWAP_BUFFERS.load(Ordering::Acquire);
     if addr == 0 {
@@ -304,47 +279,6 @@ unsafe extern "C" fn hook_swap_buffers(dpy: *mut c_void, surface: *mut c_void) -
     let original: EglSwapBuffersFn =
         core::mem::transmute::<*const c_void, EglSwapBuffersFn>(addr as *const c_void);
     original(dpy, surface)
-}
-
-/// glClear: tell the tile-based Mali-G52 to discard offscreen depth/stencil
-/// tile memory instead of writing it out to LPDDR4X.  Pixel output is
-/// unchanged because the buffer is cleared immediately afterwards.
-unsafe extern "C" fn hook_gl_clear(mask: u32) {
-    if mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT) != 0 {
-        let get_address = GL_GET_INTEGERV.load(Ordering::Acquire);
-        let invalidate_address = GL_INVALIDATE_FRAMEBUFFER.load(Ordering::Acquire);
-        if get_address != 0 && invalidate_address != 0 {
-            let get_integerv: GlGetIntegervFn =
-                core::mem::transmute::<*const c_void, GlGetIntegervFn>(get_address as *const c_void);
-            let mut bound_framebuffer: i32 = 0;
-            get_integerv(GL_DRAW_FRAMEBUFFER_BINDING, &mut bound_framebuffer);
-            if bound_framebuffer != 0 {
-                let invalidate: GlInvalidateFramebufferFn =
-                    core::mem::transmute::<*const c_void, GlInvalidateFramebufferFn>(
-                        invalidate_address as *const c_void,
-                    );
-                let mut attachments = [0u32; 2];
-                let mut count: i32 = 0;
-                if mask & GL_DEPTH_BUFFER_BIT != 0 {
-                    attachments[count as usize] = GL_DEPTH_ATTACHMENT;
-                    count += 1;
-                }
-                if mask & GL_STENCIL_BUFFER_BIT != 0 {
-                    attachments[count as usize] = GL_STENCIL_ATTACHMENT;
-                    count += 1;
-                }
-                invalidate(GL_FRAMEBUFFER, count, attachments.as_ptr());
-            }
-        }
-    }
-
-    let addr = ORIG_GL_CLEAR.load(Ordering::Acquire);
-    if addr == 0 {
-        return;
-    }
-    let original: GlClearFn =
-        core::mem::transmute::<*const c_void, GlClearFn>(addr as *const c_void);
-    original(mask);
 }
 
 /// Pass-through hooks for the upload path: present in the GOT so the whole
@@ -382,6 +316,49 @@ unsafe extern "C" fn hook_buffer_sub_data(
     let original: GlBufferSubDataFn =
         core::mem::transmute::<*const c_void, GlBufferSubDataFn>(addr as *const c_void);
     original(target, offset, size, data);
+}
+
+/// RenderDragon obtains most EGL/GLES entry points through eglGetProcAddress
+/// instead of direct PLT/GOT slots.  Intercept that lookup: save the genuine
+/// pointer returned by the real resolver, then hand back our hook for the
+/// four filtered functions.  Everything else is passed through untouched.
+unsafe extern "C" fn hook_egl_get_proc_address(name: *const libc::c_char) -> *mut c_void {
+    let addr = ORIG_GET_PROC_ADDRESS.load(Ordering::Acquire);
+    if addr == 0 {
+        return core::ptr::null_mut();
+    }
+    let original: EglGetProcAddressFn =
+        core::mem::transmute::<*const c_void, EglGetProcAddressFn>(addr as *const c_void);
+    let real = original(name);
+
+    if name.is_null() {
+        return real;
+    }
+    let requested = CStr::from_ptr(name).to_bytes();
+    let (hook, saved): (*const c_void, &AtomicUsize) = match requested {
+        b"eglSwapInterval" => (
+            hook_swap_interval as *const c_void,
+            &ORIG_SWAP_INTERVAL,
+        ),
+        b"glEnable" => (hook_gl_enable as *const c_void, &ORIG_GL_ENABLE),
+        b"glHint" => (hook_gl_hint as *const c_void, &ORIG_GL_HINT),
+        b"glTexParameteri" => (
+            hook_gl_tex_parameteri as *const c_void,
+            &ORIG_GL_TEX_PARAMETERI,
+        ),
+        _ => return real,
+    };
+
+    if !real.is_null() && saved.load(Ordering::Acquire) == 0 {
+        saved.store(real as usize, Ordering::Release);
+    }
+    info!(
+        "eglGetProcAddress: redirected {} to hook {:#x} (real {:#x})",
+        core::str::from_utf8(requested).unwrap_or("?"),
+        hook as usize,
+        real as usize
+    );
+    hook as *mut c_void
 }
 
 /// Read `MemAvailable:` from /proc/meminfo in kB.
@@ -609,25 +586,6 @@ unsafe fn resolve_symbol_fallback(name: &str) -> *mut c_void {
     libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr())
 }
 
-/// dlopen a provider (kept loaded) and dlsym one symbol from it.  Used only
-/// for read-only helper resolution; system code pages are never written.
-unsafe fn resolve_library_symbol(library: &str, symbol: &str) -> Option<*mut c_void> {
-    let lib = CString::new(library).ok()?;
-    let sym = CString::new(symbol).ok()?;
-    let handle = libc::dlopen(lib.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-    if handle.is_null() {
-        warn!("dlopen({}) failed", library);
-        return None;
-    }
-    let address = libc::dlsym(handle, sym.as_ptr());
-    if address.is_null() {
-        warn!("dlsym({}, {}) failed", library, symbol);
-        return None;
-    }
-    info!("resolved {}:{} at {:#x}", library, symbol, address as usize);
-    Some(address)
-}
-
 unsafe fn scan_relocations(
     module: &ModuleInfo,
     dynamic: &DynamicInfo,
@@ -704,11 +662,11 @@ unsafe fn scan_relocations(
                 &ORIG_SWAP_BUFFERS,
                 "eglSwapBuffers",
             ),
-            b"glClear" => (
-                b"glClear",
-                hook_gl_clear as *const c_void,
-                &ORIG_GL_CLEAR,
-                "glClear",
+            b"eglGetProcAddress" => (
+                b"eglGetProcAddress",
+                hook_egl_get_proc_address as *const c_void,
+                &ORIG_GET_PROC_ADDRESS,
+                "eglGetProcAddress",
             ),
             b"glTexSubImage2D" => (
                 b"glTexSubImage2D",
@@ -784,22 +742,6 @@ fn install_got_hooks() {
             }
         }
     };
-
-    // Resolve the two helper GL entry points used by the zero-visual-loss
-    // framebuffer invalidation path.  dlsym only: no system code page is
-    // ever written to.
-    unsafe {
-        if let Some(address) = resolve_library_symbol("libGLESv2.so", "glInvalidateFramebuffer") {
-            GL_INVALIDATE_FRAMEBUFFER.store(address as usize, Ordering::Release);
-        } else {
-            warn!("glInvalidateFramebuffer unavailable; framebuffer invalidation disabled");
-        }
-        if let Some(address) = resolve_library_symbol("libGLESv2.so", "glGetIntegerv") {
-            GL_GET_INTEGERV.store(address as usize, Ordering::Release);
-        } else {
-            warn!("glGetIntegerv unavailable; framebuffer invalidation disabled");
-        }
-    }
 
     // DT_JMPREL holds PLT (JUMP_SLOT) entries; DT_RELA also carries GLOB_DAT
     // entries.  Scan both so either relocation style is covered.
