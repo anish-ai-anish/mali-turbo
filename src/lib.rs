@@ -14,9 +14,15 @@
 use jni::objects::{JObject, JString, JValue};
 use jni::JavaVM;
 use log::{error, info, warn};
+use std::cell::Cell;
 use std::ffi::{c_int, c_void, CStr, CString};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+// One-shot big-core pinning flag, tracked per thread as required.
+thread_local! {
+    static PINNED: Cell<bool> = const { Cell::new(false) };
+}
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -28,6 +34,20 @@ const GL_GENERATE_MIPMAP_HINT: u32 = 0x8192;
 const GL_FRAGMENT_SHADER_DERIVATIVE_HINT: u32 = 0x8B8B;
 const GL_LINEAR_MIPMAP_LINEAR: u32 = 0x2703;
 const GL_LINEAR_MIPMAP_NEAREST: u32 = 0x2701;
+const GL_DITHER: u32 = 0x0BD0;
+const GL_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FE;
+
+// Framebuffer invalidation enums (zero visual loss on tile-based Mali GPUs).
+const GL_DEPTH_BUFFER_BIT: u32 = 0x0100;
+const GL_STENCIL_BUFFER_BIT: u32 = 0x0400;
+const GL_DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+const GL_FRAMEBUFFER: u32 = 0x8D40;
+const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
+const GL_STENCIL_ATTACHMENT: u32 = 0x8D20;
+
+// Threshold-based RAM guard.
+const MEM_AVAILABLE_THRESHOLD_KB: u64 = 650_000;
+const MALLOC_TRIM_PAD: usize = 4 * 1024 * 1024;
 
 // ELF64 layouts.  libc on Android does not export Dyn/Rela/Sym, so they are
 // declared locally with the exact System V ABI layouts.
@@ -74,16 +94,30 @@ const R_AARCH64_GLOB_DAT: u64 = 1025;
 
 // Native signatures of the functions we redirect.
 type EglSwapIntervalFn = unsafe extern "C" fn(*mut c_void, i32) -> i32;
+type EglSwapBuffersFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 type GlEnableFn = unsafe extern "C" fn(u32);
 type GlHintFn = unsafe extern "C" fn(u32, u32);
+type GlClearFn = unsafe extern "C" fn(u32);
 type GlTexParameteriFn = unsafe extern "C" fn(u32, u32, i32);
+type GlTexSubImage2DFn = unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
+type GlBufferSubDataFn = unsafe extern "C" fn(u32, isize, isize, *const c_void);
+type GlInvalidateFramebufferFn = unsafe extern "C" fn(u32, i32, *const u32);
+type GlGetIntegervFn = unsafe extern "C" fn(u32, *mut i32);
 type MallocTrimFn = unsafe extern "C" fn(usize) -> i32;
 
 // Real (pre-hook) implementations, published only once a GOT slot is armed.
 static ORIG_SWAP_INTERVAL: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SWAP_BUFFERS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GL_ENABLE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GL_HINT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GL_CLEAR: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GL_TEX_PARAMETERI: AtomicUsize = AtomicUsize::new(0);
+static ORIG_TEX_SUB_IMAGE_2D: AtomicUsize = AtomicUsize::new(0);
+static ORIG_BUFFER_SUB_DATA: AtomicUsize = AtomicUsize::new(0);
+static GL_INVALIDATE_FRAMEBUFFER: AtomicUsize = AtomicUsize::new(0);
+static GL_GET_INTEGERV: AtomicUsize = AtomicUsize::new(0);
+static LAST_SWAP_DISPLAY: AtomicUsize = AtomicUsize::new(0);
+static PINNING_LOGGED: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
 // JNI entry point
@@ -97,7 +131,7 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jni::sys::jint 
             .with_tag("MaliTurbo"),
     );
 
-    info!("JNI_OnLoad: MaliTurbo initializing (GOT/PLT mode)");
+    info!("JNI_OnLoad: MaliTurbo v3 initializing (GOT/PLT mode, big-core pinning)");
 
     match std::thread::Builder::new()
         .name("mali-turbo".to_string())
@@ -117,21 +151,31 @@ fn worker(vm: JavaVM) {
     // 2) Enforce the client-side options.txt values once at startup.
     enforce_options(&vm);
 
-    // 3) Low-priority allocator maintenance every 15 seconds.
+    // 3) Threshold-based allocator maintenance (checked every 30 seconds).
     let trim: Option<MallocTrimFn> = unsafe { resolve_malloc_trim() };
     if trim.is_none() {
-        info!("malloc_trim not exported by the platform allocator; trim loop is a no-op");
+        info!("malloc_trim not exported by the platform allocator; RAM guard is a no-op");
     }
 
     let mut ticks: u32 = 0;
     loop {
-        if let Some(f) = trim {
-            // SAFETY: pointer came from dlsym of a real C function.
-            unsafe { f(0) };
+        ticks = ticks.wrapping_add(1);
+
+        // Every 30 seconds: trim only when available RAM is genuinely low,
+        // avoiding the periodic kswapd/ZRAM hitches of unconditional trims.
+        if ticks % 2 == 0 {
+            if let (Some(f), Some(available)) = (trim, mem_available_kb()) {
+                if available < MEM_AVAILABLE_THRESHOLD_KB {
+                    unsafe { f(MALLOC_TRIM_PAD) };
+                    info!(
+                        "RAM guard: MemAvailable {} kB below threshold, malloc_trim({})",
+                        available, MALLOC_TRIM_PAD
+                    );
+                }
+            }
         }
 
         // Re-apply options periodically in case the game rewrites them.
-        ticks = ticks.wrapping_add(1);
         if ticks % 4 == 0 {
             enforce_options(&vm);
         }
@@ -155,8 +199,8 @@ unsafe extern "C" fn hook_swap_interval(dpy: *mut c_void, _interval: i32) -> i32
 }
 
 unsafe extern "C" fn hook_gl_enable(cap: u32) {
-    if cap == GL_MULTISAMPLE {
-        return; // hardware MSAA wastes Mali-G52 tile-buffer bandwidth
+    if cap == GL_MULTISAMPLE || cap == GL_DITHER {
+        return; // MSAA and dithering waste tile-buffer bandwidth; no visual loss
     }
     let addr = ORIG_GL_ENABLE.load(Ordering::Acquire);
     if addr == 0 {
@@ -190,10 +234,166 @@ unsafe extern "C" fn hook_gl_tex_parameteri(target: u32, pname: u32, param: i32)
         core::mem::transmute::<*const c_void, GlTexParameteriFn>(addr as *const c_void);
     let adjusted = if param as u32 == GL_LINEAR_MIPMAP_LINEAR {
         GL_LINEAR_MIPMAP_NEAREST as i32
+    } else if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && param > 1 {
+        1
     } else {
         param
     };
     original(target, pname, adjusted);
+}
+
+/// Pin the calling render thread to the Helio G80 Cortex-A75 big cores
+/// (CPU 6 and 7), clamped to the number of CPUs the kernel reports.
+unsafe fn pin_current_thread_to_big_cores() {
+    let configured = libc::sysconf(libc::_SC_NPROCESSORS_CONF);
+    if configured <= 0 {
+        return;
+    }
+    let maximum = configured as usize;
+    let mut set: libc::cpu_set_t = core::mem::zeroed();
+    let mut selected = false;
+    for cpu in [6usize, 7usize] {
+        if cpu < maximum {
+            libc::CPU_SET(cpu, &mut set);
+            selected = true;
+        }
+    }
+    if !selected {
+        return;
+    }
+    let set_size = core::mem::size_of::<libc::cpu_set_t>();
+    if libc::sched_setaffinity(0, set_size, &set) != 0 {
+        warn!("sched_setaffinity to big cores failed");
+    }
+    if libc::setpriority(libc::PRIO_PROCESS, 0, -8) != 0 {
+        // Negative nice requires CAP_SYS_NICE; failure is harmless.
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 0);
+    }
+    if !PINNING_LOGGED.swap(true, Ordering::AcqRel) {
+        info!("Pinned render thread to Cortex-A75 big cores");
+    }
+}
+
+/// eglSwapBuffers: one-time big-core pin + per-display VSync enforcement.
+unsafe extern "C" fn hook_swap_buffers(dpy: *mut c_void, surface: *mut c_void) -> i32 {
+    PINNED.with(|pinned| {
+        if !pinned.get() {
+            pinned.set(true);
+            pin_current_thread_to_big_cores();
+        }
+    });
+
+    // Surface recreation can silently restore VSync to 1; re-enforce 0 once
+    // for every distinct EGLDisplay we observe.
+    let display = dpy as usize;
+    if display != 0 && LAST_SWAP_DISPLAY.load(Ordering::Acquire) != display {
+        let interval_address = ORIG_SWAP_INTERVAL.load(Ordering::Acquire);
+        if interval_address != 0 {
+            let swap_interval: EglSwapIntervalFn = core::mem::transmute::<*const c_void, EglSwapIntervalFn>(
+                interval_address as *const c_void,
+            );
+            swap_interval(dpy, 0);
+            LAST_SWAP_DISPLAY.store(display, Ordering::Release);
+        }
+    }
+
+    let addr = ORIG_SWAP_BUFFERS.load(Ordering::Acquire);
+    if addr == 0 {
+        return 0;
+    }
+    let original: EglSwapBuffersFn =
+        core::mem::transmute::<*const c_void, EglSwapBuffersFn>(addr as *const c_void);
+    original(dpy, surface)
+}
+
+/// glClear: tell the tile-based Mali-G52 to discard offscreen depth/stencil
+/// tile memory instead of writing it out to LPDDR4X.  Pixel output is
+/// unchanged because the buffer is cleared immediately afterwards.
+unsafe extern "C" fn hook_gl_clear(mask: u32) {
+    if mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT) != 0 {
+        let get_address = GL_GET_INTEGERV.load(Ordering::Acquire);
+        let invalidate_address = GL_INVALIDATE_FRAMEBUFFER.load(Ordering::Acquire);
+        if get_address != 0 && invalidate_address != 0 {
+            let get_integerv: GlGetIntegervFn =
+                core::mem::transmute::<*const c_void, GlGetIntegervFn>(get_address as *const c_void);
+            let mut bound_framebuffer: i32 = 0;
+            get_integerv(GL_DRAW_FRAMEBUFFER_BINDING, &mut bound_framebuffer);
+            if bound_framebuffer != 0 {
+                let invalidate: GlInvalidateFramebufferFn =
+                    core::mem::transmute::<*const c_void, GlInvalidateFramebufferFn>(
+                        invalidate_address as *const c_void,
+                    );
+                let mut attachments = [0u32; 2];
+                let mut count: i32 = 0;
+                if mask & GL_DEPTH_BUFFER_BIT != 0 {
+                    attachments[count as usize] = GL_DEPTH_ATTACHMENT;
+                    count += 1;
+                }
+                if mask & GL_STENCIL_BUFFER_BIT != 0 {
+                    attachments[count as usize] = GL_STENCIL_ATTACHMENT;
+                    count += 1;
+                }
+                invalidate(GL_FRAMEBUFFER, count, attachments.as_ptr());
+            }
+        }
+    }
+
+    let addr = ORIG_GL_CLEAR.load(Ordering::Acquire);
+    if addr == 0 {
+        return;
+    }
+    let original: GlClearFn =
+        core::mem::transmute::<*const c_void, GlClearFn>(addr as *const c_void);
+    original(mask);
+}
+
+/// Pass-through hooks for the upload path: present in the GOT so the whole
+/// chunk-upload path is redirected through libminecraftpe.so only.
+unsafe extern "C" fn hook_tex_sub_image_2d(
+    target: u32,
+    level: i32,
+    x_offset: i32,
+    y_offset: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    kind: u32,
+    pixels: *const c_void,
+) {
+    let addr = ORIG_TEX_SUB_IMAGE_2D.load(Ordering::Acquire);
+    if addr == 0 {
+        return;
+    }
+    let original: GlTexSubImage2DFn =
+        core::mem::transmute::<*const c_void, GlTexSubImage2DFn>(addr as *const c_void);
+    original(target, level, x_offset, y_offset, width, height, format, kind, pixels);
+}
+
+unsafe extern "C" fn hook_buffer_sub_data(
+    target: u32,
+    offset: isize,
+    size: isize,
+    data: *const c_void,
+) {
+    let addr = ORIG_BUFFER_SUB_DATA.load(Ordering::Acquire);
+    if addr == 0 {
+        return;
+    }
+    let original: GlBufferSubDataFn =
+        core::mem::transmute::<*const c_void, GlBufferSubDataFn>(addr as *const c_void);
+    original(target, offset, size, data);
+}
+
+/// Read `MemAvailable:` from /proc/meminfo in kB.
+fn mem_available_kb() -> Option<u64> {
+    let bytes = std::fs::read("/proc/meminfo").ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -479,6 +679,30 @@ unsafe fn scan_relocations(
                 &ORIG_GL_TEX_PARAMETERI,
                 "glTexParameteri",
             ),
+            b"eglSwapBuffers" => (
+                b"eglSwapBuffers",
+                hook_swap_buffers as *const c_void,
+                &ORIG_SWAP_BUFFERS,
+                "eglSwapBuffers",
+            ),
+            b"glClear" => (
+                b"glClear",
+                hook_gl_clear as *const c_void,
+                &ORIG_GL_CLEAR,
+                "glClear",
+            ),
+            b"glTexSubImage2D" => (
+                b"glTexSubImage2D",
+                hook_tex_sub_image_2d as *const c_void,
+                &ORIG_TEX_SUB_IMAGE_2D,
+                "glTexSubImage2D",
+            ),
+            b"glBufferSubData" => (
+                b"glBufferSubData",
+                hook_buffer_sub_data as *const c_void,
+                &ORIG_BUFFER_SUB_DATA,
+                "glBufferSubData",
+            ),
             _ => continue,
         };
 
@@ -541,6 +765,22 @@ fn install_got_hooks() {
             }
         }
     };
+
+    // Resolve the two helper GL entry points used by the zero-visual-loss
+    // framebuffer invalidation path.  dlsym only: no system code page is
+    // ever written to.
+    unsafe {
+        if let Some(address) = resolve_library_symbol("libGLESv2.so", "glInvalidateFramebuffer") {
+            GL_INVALIDATE_FRAMEBUFFER.store(address as usize, Ordering::Release);
+        } else {
+            warn!("glInvalidateFramebuffer unavailable; framebuffer invalidation disabled");
+        }
+        if let Some(address) = resolve_library_symbol("libGLESv2.so", "glGetIntegerv") {
+            GL_GET_INTEGERV.store(address as usize, Ordering::Release);
+        } else {
+            warn!("glGetIntegerv unavailable; framebuffer invalidation disabled");
+        }
+    }
 
     // DT_JMPREL holds PLT (JUMP_SLOT) entries; DT_RELA also carries GLOB_DAT
     // entries.  Scan both so either relocation style is covered.
