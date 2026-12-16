@@ -609,6 +609,25 @@ unsafe fn resolve_symbol_fallback(name: &str) -> *mut c_void {
     libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr())
 }
 
+/// dlopen a provider (kept loaded) and dlsym one symbol from it.  Used only
+/// for read-only helper resolution; system code pages are never written.
+unsafe fn resolve_library_symbol(library: &str, symbol: &str) -> Option<*mut c_void> {
+    let lib = CString::new(library).ok()?;
+    let sym = CString::new(symbol).ok()?;
+    let handle = libc::dlopen(lib.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+    if handle.is_null() {
+        warn!("dlopen({}) failed", library);
+        return None;
+    }
+    let address = libc::dlsym(handle, sym.as_ptr());
+    if address.is_null() {
+        warn!("dlsym({}, {}) failed", library, symbol);
+        return None;
+    }
+    info!("resolved {}:{} at {:#x}", library, symbol, address as usize);
+    Some(address)
+}
+
 unsafe fn scan_relocations(
     module: &ModuleInfo,
     dynamic: &DynamicInfo,
