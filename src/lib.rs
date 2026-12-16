@@ -654,7 +654,7 @@ fn load_config() -> bool {
         let mut parts = line.splitn(2, ':');
         let key = match parts.next() { Some(k) => k.trim(), None => continue };
         let value = match parts.next() { Some(v) => v.trim(), None => continue };
-        let boolean = |atom: &AtomicBool| { if let Some(v) = parse_bool(value) { atom.store(v, Ordering::Release); count += 1; } };
+        let mut boolean = |atom: &AtomicBool| { if let Some(v) = parse_bool(value) { atom.store(v, Ordering::Release); count += 1; } };
         match key {
             "master_client" => boolean(&CONFIG.master_client),
             "distance_lod" => boolean(&CONFIG.distance_lod),
