@@ -808,6 +808,8 @@ fn find_activity(vm: &JavaVM) -> Option<GlobalRef> {
         if !jni_ok(env) { activity = None; }
         if activity.is_some() { break; }
     }
+    // Never leak a pending JNI exception into the host thread.
+    let _ = jni_ok(env);
     activity
 }
 
@@ -821,50 +823,90 @@ fn create_text_view(env: &mut jni::JNIEnv, activity: &JObject, text: &str, color
     let _ = env.call_method(&view, "setBackgroundColor", "(I)V", &[(0xFF141820u32 as i32).into()]);
     let _ = env.call_method(&view, "setPadding", "(IIII)V", &[16i32.into(), 10i32.into(), 16i32.into(), 10i32.into()]);
     if !jni_ok(env) { return None; }
-    env.new_global_ref(&view).ok()
+    let global = env.new_global_ref(&view).ok();
+    let _ = jni_ok(env);
+    global
 }
 
+/// Safe wrapper: any JNI failure, pending exception, or panic inside HUD
+/// setup is contained here and never reaches the host app.
 fn create_hud(vm: &JavaVM) -> bool {
     if let Ok(holder) = HUD_VIEWS.lock() { if holder.is_some() { return true; } }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| create_hud_inner(vm))) {
+        Ok(result) => result,
+        Err(_) => {
+            warn!("HUD: setup failed safely; optimizer continues without overlay");
+            false
+        }
+    }
+}
+
+fn create_hud_inner(vm: &JavaVM) -> bool {
     let activity = match find_activity(vm) { Some(a) => a, None => return false };
     let mut guard = match vm.attach_current_thread() { Ok(g) => g, Err(_) => return false };
     let env = &mut *guard;
-    let window = match env.call_method(activity.as_obj(), "getWindow", "()Landroid/view/Window;", &[]) {
-        Ok(v) => match v.l() { Ok(w) => w, Err(_) => return false }, Err(_) => return false,
-    };
-    let decor = match env.call_method(&window, "getDecorView", "()Landroid/view/View;", &[]) {
-        Ok(v) => match v.l() { Ok(d) => d, Err(_) => return false }, Err(_) => return false,
-    };
-    if !jni_ok(env) || decor.is_null() { return false; }
 
-    let pill = match create_text_view(env, activity.as_obj(), "MT | -- FPS | --ms | --", 0xFF38BDF8u32 as i32) {
-        Some(v) => v, None => return false,
-    };
-    let panel = match create_text_view(env, activity.as_obj(), "", 0xFF38BDF8u32 as i32) {
-        Some(v) => v, None => return false,
-    };
-    let _ = env.call_method(panel.as_obj(), "setVisibility", "(I)V", &[8i32.into()]);
-    if !jni_ok(env) { return false; }
-
-    let add_view = |env: &mut jni::JNIEnv, view: &GlobalRef, top: i32| -> bool {
-        let params = match env.new_object("android/widget/FrameLayout$LayoutParams", "(II)V", &[(-1i32).into(), (-2i32).into()]) {
-            Ok(p) => p, Err(_) => return false,
+    let result = 'hud: {
+        let window = match env.call_method(activity.as_obj(), "getWindow", "()Landroid/view/Window;", &[]) {
+            Ok(v) => match v.l() { Ok(w) => w, Err(_) => break 'hud false },
+            Err(_) => break 'hud false,
         };
-        let _ = env.call_method(&params, "setGravity", "(I)V", &[8388657i32.into()]);
-        let _ = env.call_method(&params, "setMargins", "(IIII)V", &[16i32.into(), top.into(), 16i32.into(), 0i32.into()]);
-        let ok = env.call_method(&decor, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",
-            &[JValue::Object(view.as_obj()), JValue::Object(&params)]).is_ok();
-        ok && jni_ok(env)
+        if !jni_ok(env) { break 'hud false; }
+        let decor = match env.call_method(&window, "getDecorView", "()Landroid/view/View;", &[]) {
+            Ok(v) => match v.l() { Ok(d) => d, Err(_) => break 'hud false },
+            Err(_) => break 'hud false,
+        };
+        if !jni_ok(env) || decor.is_null() { break 'hud false; }
+
+        let pill = match create_text_view(env, activity.as_obj(), "MT | -- FPS | --ms | --", 0xFF38BDF8u32 as i32) {
+            Some(v) => v, None => break 'hud false,
+        };
+        let panel = match create_text_view(env, activity.as_obj(), "", 0xFF38BDF8u32 as i32) {
+            Some(v) => v, None => break 'hud false,
+        };
+        let _ = env.call_method(panel.as_obj(), "setVisibility", "(I)V", &[8i32.into()]);
+        if !jni_ok(env) { break 'hud false; }
+
+        // FrameLayout.LayoutParams has a public int `gravity` FIELD, not a
+        // setGravity(int) method.  Write the field directly (TOP|START).
+        let add_view = |env: &mut jni::JNIEnv, view: &GlobalRef, top: i32| -> bool {
+            let params = match env.new_object(
+                "android/widget/FrameLayout$LayoutParams",
+                "(II)V",
+                &[(-1i32).into(), (-2i32).into()],
+            ) {
+                Ok(p) => p,
+                Err(_) => { let _ = jni_ok(env); return false; }
+            };
+            let _ = env.set_field(&params, "gravity", "I", JValue::Int(0x800003 | 0x30));
+            if !jni_ok(env) { return false; }
+            let _ = env.call_method(&params, "setMargins", "(IIII)V",
+                &[16i32.into(), top.into(), 16i32.into(), 0i32.into()]);
+            if !jni_ok(env) { return false; }
+            let added = env.call_method(
+                &decor,
+                "addView",
+                "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",
+                &[JValue::Object(view.as_obj()), JValue::Object(&params)],
+            ).is_ok();
+            added && jni_ok(env)
+        };
+
+        if !add_view(env, &pill, 96) || !add_view(env, &panel, 160) {
+            let _ = env.call_method(&decor, "removeView", "(Landroid/view/View;)V", &[JValue::Object(pill.as_obj())]);
+            let _ = jni_ok(env);
+            let _ = env.call_method(&decor, "removeView", "(Landroid/view/View;)V", &[JValue::Object(panel.as_obj())]);
+            let _ = jni_ok(env);
+            break 'hud false;
+        }
+        if let Ok(mut holder) = HUD_VIEWS.lock() { *holder = Some((pill, panel)); }
+        info!("HUD: native telemetry overlay attached");
+        true
     };
 
-    if !add_view(env, &pill, 96) || !add_view(env, &panel, 160) {
-        let _ = env.call_method(&decor, "removeView", "(Landroid/view/View;)V", &[JValue::Object(pill.as_obj())]);
-        let _ = env.call_method(&decor, "removeView", "(Landroid/view/View;)V", &[JValue::Object(panel.as_obj())]);
-        return false;
-    }
-    if let Ok(mut holder) = HUD_VIEWS.lock() { *holder = Some((pill, panel)); }
-    info!("HUD: native telemetry overlay attached");
-    true
+    // Always drain a pending exception before returning to the host app.
+    let _ = jni_ok(env);
+    result
 }
 
 fn hud_text() -> String {
