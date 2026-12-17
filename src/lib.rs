@@ -27,8 +27,6 @@ thread_local! {
 // GL / EGL constants (OpenGL ES 2.0 only)
 // ---------------------------------------------------------------------------
 
-const GL_MULTISAMPLE: u32 = 0x809D;
-const GL_FOG: u32 = 0x0B60;
 const GL_FASTEST: u32 = 0x1101;
 const GL_GENERATE_MIPMAP_HINT: u32 = 0x8192;
 const GL_FRAGMENT_SHADER_DERIVATIVE_HINT: u32 = 0x8B8B;
@@ -37,18 +35,15 @@ const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 const GL_LINEAR_MIPMAP_LINEAR: u32 = 0x2703;
 const GL_LINEAR_MIPMAP_NEAREST: u32 = 0x2701;
 const GL_NEAREST_MIPMAP_NEAREST: u32 = 0x2700;
-const GL_NEAREST: u32 = 0x2600;
-const GL_CULL_FACE: u32 = 0x0B44;
-const GL_BLEND: u32 = 0x0BE2;
 const GL_TRIANGLES: u32 = 0x0004;
-const GL_LINES: u32 = 0x0001;
 const EGL_NONE: i32 = 0x3038;
 const EGL_SAMPLES: i32 = 0x3031;
 const EGL_SAMPLE_BUFFERS: i32 = 0x3032;
 
 const MEM_AVAILABLE_THRESHOLD_KB: u64 = 650_000;
 const MALLOC_TRIM_PAD: usize = 4 * 1024 * 1024;
-const BLOCKS_PER_CHUNK: f64 = 16.0;
+/// Draw calls beyond this are treated as heavy 13-20 chunk terrain work.
+const DRAW_HEAVY_THRESHOLD: u32 = 450;
 
 // ELF64 layouts (libc on Android does not export Dyn/Rela/Sym).
 #[repr(C)]
@@ -82,6 +77,7 @@ const R_AARCH64_GLOB_DAT: u64 = 1025;
 struct ClientConfig {
     master_client: AtomicBool,
     distance_lod: AtomicBool,
+    max_draws_lod: AtomicU32,
     lod_start_chunks: AtomicU32,
     horizon_lod: AtomicBool,
     skip_far_blend: AtomicBool,
@@ -105,6 +101,7 @@ struct ClientConfig {
 static CONFIG: ClientConfig = ClientConfig {
     master_client: AtomicBool::new(true),
     distance_lod: AtomicBool::new(true),
+    max_draws_lod: AtomicU32::new(200),
     lod_start_chunks: AtomicU32::new(6),
     horizon_lod: AtomicBool::new(true),
     skip_far_blend: AtomicBool::new(true),
@@ -138,7 +135,9 @@ fn parse_bool(text: &str) -> Option<bool> {
 // Runtime state
 // ---------------------------------------------------------------------------
 
-static LAST_CHUNK_DIST_SQ: AtomicU64 = AtomicU64::new(0); // f64 bits
+static FRAME_DRAWS: AtomicU32 = AtomicU32::new(0);
+static MIP_FILTER_APPLIED: AtomicBool = AtomicBool::new(false);
+static V9_LOGGED: AtomicBool = AtomicBool::new(false);
 static PINNING_LOGGED: AtomicBool = AtomicBool::new(false);
 static FRAME_MS: AtomicU32 = AtomicU32::new(0);
 static FPS: AtomicU32 = AtomicU32::new(0);
@@ -153,35 +152,18 @@ static ORIG_SWAP_INTERVAL: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SWAP_BUFFERS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_PROC_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CHOOSE_CONFIG: AtomicUsize = AtomicUsize::new(0);
-static ORIG_GL_ENABLE: AtomicUsize = AtomicUsize::new(0);
-static ORIG_GL_DISABLE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GL_HINT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GL_TEX_PARAMETERI: AtomicUsize = AtomicUsize::new(0);
-static ORIG_GL_IS_ENABLED: AtomicUsize = AtomicUsize::new(0);
-static ORIG_USE_PROGRAM: AtomicUsize = AtomicUsize::new(0);
-static ORIG_UNIFORM_4FV: AtomicUsize = AtomicUsize::new(0);
-static ORIG_UNIFORM_MATRIX_4FV: AtomicUsize = AtomicUsize::new(0);
 static ORIG_DRAW_ELEMENTS: AtomicUsize = AtomicUsize::new(0);
-static ORIG_DRAW_ARRAYS: AtomicUsize = AtomicUsize::new(0);
-static ORIG_TEX_SUB_IMAGE_2D: AtomicUsize = AtomicUsize::new(0);
-static ORIG_BUFFER_SUB_DATA: AtomicUsize = AtomicUsize::new(0);
 
 // Native signatures.
 type EglSwapIntervalFn = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type EglSwapBuffersFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 type EglGetProcAddressFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type EglChooseConfigFn = unsafe extern "C" fn(*mut c_void, *const i32, *mut *mut c_void, i32, *mut i32) -> i32;
-type GlVoid1Fn = unsafe extern "C" fn(u32);
-type GlIsEnabledFn = unsafe extern "C" fn(u32) -> u8;
 type GlHintFn = unsafe extern "C" fn(u32, u32);
 type GlTexParameteriFn = unsafe extern "C" fn(u32, u32, i32);
-type GlUseProgramFn = unsafe extern "C" fn(u32);
-type GlUniform4fvFn = unsafe extern "C" fn(i32, i32, *const f32);
-type GlUniformMatrix4fvFn = unsafe extern "C" fn(i32, i32, u8, *const f32);
 type GlDrawElementsFn = unsafe extern "C" fn(u32, i32, u32, *const c_void);
-type GlDrawArraysFn = unsafe extern "C" fn(u32, i32, i32);
-type GlTexSubImage2DFn = unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
-type GlBufferSubDataFn = unsafe extern "C" fn(u32, isize, isize, *const c_void);
 type MallocTrimFn = unsafe extern "C" fn(usize) -> i32;
 
 // ---------------------------------------------------------------------------
@@ -195,7 +177,7 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jni::sys::jint 
             .with_max_level(log::LevelFilter::Info)
             .with_tag("MaliTurbo"),
     );
-    info!("JNI_OnLoad: MaliTurbo v8 starting");
+    info!("JNI_OnLoad: MaliTurbo v9 starting (draw-budget LOD)");
     match std::thread::Builder::new().name("mali-turbo".to_string()).spawn(move || worker(vm)) {
         Ok(_) => info!("JNI_OnLoad: worker spawned"),
         Err(e) => error!("JNI_OnLoad: worker spawn failed: {}", e),
@@ -265,18 +247,9 @@ fn hook_for_name(name: &[u8]) -> Option<(*const c_void, &'static AtomicUsize)> {
         b"eglSwapBuffers" => Some((hook_swap_buffers as *const c_void, &ORIG_SWAP_BUFFERS)),
         b"eglGetProcAddress" => Some((hook_get_proc_address as *const c_void, &ORIG_GET_PROC_ADDRESS)),
         b"eglChooseConfig" => Some((hook_choose_config as *const c_void, &ORIG_CHOOSE_CONFIG)),
-        b"glEnable" => Some((hook_gl_enable as *const c_void, &ORIG_GL_ENABLE)),
-        b"glDisable" => Some((hook_gl_disable as *const c_void, &ORIG_GL_DISABLE)),
         b"glHint" => Some((hook_gl_hint as *const c_void, &ORIG_GL_HINT)),
         b"glTexParameteri" => Some((hook_gl_tex_parameteri as *const c_void, &ORIG_GL_TEX_PARAMETERI)),
-        b"glIsEnabled" => Some((hook_gl_is_enabled as *const c_void, &ORIG_GL_IS_ENABLED)),
-        b"glUseProgram" => Some((hook_use_program as *const c_void, &ORIG_USE_PROGRAM)),
-        b"glUniform4fv" => Some((hook_uniform4fv as *const c_void, &ORIG_UNIFORM_4FV)),
-        b"glUniformMatrix4fv" => Some((hook_uniform_matrix4fv as *const c_void, &ORIG_UNIFORM_MATRIX_4FV)),
         b"glDrawElements" => Some((hook_draw_elements as *const c_void, &ORIG_DRAW_ELEMENTS)),
-        b"glDrawArrays" => Some((hook_draw_arrays as *const c_void, &ORIG_DRAW_ARRAYS)),
-        b"glTexSubImage2D" => Some((hook_tex_sub_image_2d as *const c_void, &ORIG_TEX_SUB_IMAGE_2D)),
-        b"glBufferSubData" => Some((hook_buffer_sub_data as *const c_void, &ORIG_BUFFER_SUB_DATA)),
         _ => None,
     }
 }
@@ -302,6 +275,10 @@ unsafe extern "C" fn hook_swap_interval(dpy: *mut c_void, _interval: i32) -> i32
 }
 
 unsafe extern "C" fn hook_swap_buffers(dpy: *mut c_void, surface: *mut c_void) -> i32 {
+    // Frame budget starts fresh: the first 200 draws of every frame are
+    // passed through untouched (UI, hand, sky, nearby chunks).
+    FRAME_DRAWS.store(0, Ordering::Release);
+    MIP_FILTER_APPLIED.store(false, Ordering::Release);
     if CONFIG.big_core_pin.load(Ordering::Relaxed) {
         PINNED.with(|pinned| {
             if !pinned.get() {
@@ -369,28 +346,11 @@ unsafe extern "C" fn hook_choose_config(
     original(dpy, adjusted.as_ptr(), configs, config_size, num_config)
 }
 
-unsafe extern "C" fn hook_gl_enable(cap: u32) {
-    if cap == GL_MULTISAMPLE { return; }
-    if CONFIG.no_fog.load(Ordering::Relaxed) && cap == GL_FOG { return; }
-    if let Some(f) = call_original::<GlVoid1Fn>(&ORIG_GL_ENABLE) { f(cap); }
-}
-
-unsafe extern "C" fn hook_gl_disable(cap: u32) {
-    if let Some(f) = call_original::<GlVoid1Fn>(&ORIG_GL_DISABLE) { f(cap); }
-}
-
 unsafe extern "C" fn hook_gl_hint(target: u32, mode: u32) {
     let mode = if CONFIG.fast_shader_hints.load(Ordering::Relaxed)
         && (target == GL_GENERATE_MIPMAP_HINT || target == GL_FRAGMENT_SHADER_DERIVATIVE_HINT)
     { GL_FASTEST } else { mode };
     if let Some(f) = call_original::<GlHintFn>(&ORIG_GL_HINT) { f(target, mode); }
-}
-
-unsafe extern "C" fn hook_gl_is_enabled(cap: u32) -> u8 {
-    match call_original::<GlIsEnabledFn>(&ORIG_GL_IS_ENABLED) {
-        Some(f) => f(cap),
-        None => 0,
-    }
 }
 
 unsafe extern "C" fn hook_gl_tex_parameteri(target: u32, pname: u32, param: i32) {
@@ -402,143 +362,57 @@ unsafe extern "C" fn hook_gl_tex_parameteri(target: u32, pname: u32, param: i32)
     }
 }
 
-unsafe extern "C" fn hook_use_program(program: u32) {
-    LAST_CHUNK_DIST_SQ.store(0f64.to_bits(), Ordering::Release);
-    if let Some(f) = call_original::<GlUseProgramFn>(&ORIG_USE_PROGRAM) { f(program); }
-}
-
-unsafe extern "C" fn hook_uniform4fv(location: i32, count: i32, value: *const f32) {
-    if count > 0 && !value.is_null() {
-        let x = core::ptr::read_unaligned(value);
-        let z = core::ptr::read_unaligned(value.add(2));
-        let w = core::ptr::read_unaligned(value.add(3));
-        if x.abs() <= 512.0 && z.abs() <= 512.0 && (w == 0.0 || (w - 1.0).abs() < 0.01) {
-            let distance_sq = (x as f64) * (x as f64) + (z as f64) * (z as f64);
-            LAST_CHUNK_DIST_SQ.store(distance_sq.to_bits(), Ordering::Release);
-        }
-    }
-    if let Some(f) = call_original::<GlUniform4fvFn>(&ORIG_UNIFORM_4FV) { f(location, count, value); }
-}
-
-unsafe extern "C" fn hook_uniform_matrix4fv(location: i32, count: i32, transpose: u8, value: *const f32) {
-    if count > 0 && !value.is_null() {
-        let x = core::ptr::read_unaligned(value.add(12));
-        let z = core::ptr::read_unaligned(value.add(14));
-        if x.abs() <= 512.0 && z.abs() <= 512.0 {
-            let distance_sq = (x as f64) * (x as f64) + (z as f64) * (z as f64);
-            LAST_CHUNK_DIST_SQ.store(distance_sq.to_bits(), Ordering::Release);
-        }
-    }
-    if let Some(f) = call_original::<GlUniformMatrix4fvFn>(&ORIG_UNIFORM_MATRIX_4FV) {
-        f(location, count, transpose, value);
-    }
-}
-
-fn chunk_distance() -> f64 {
-    f64::from_bits(LAST_CHUNK_DIST_SQ.load(Ordering::Acquire)).sqrt() / BLOCKS_PER_CHUNK
-}
-
 unsafe fn apply_min_filter(filter: u32) {
     if let Some(f) = call_original::<GlTexParameteriFn>(&ORIG_GL_TEX_PARAMETERI) {
         f(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter as i32);
     }
 }
 
+/// Zero-overhead, Sodium-safe LOD: decided purely from this frame's draw
+/// counter and the batch's index count.  No uniform reads, no GL queries.
 unsafe extern "C" fn hook_draw_elements(mode: u32, count: i32, kind: u32, indices: *const c_void) {
-    if !CONFIG.master_client.load(Ordering::Relaxed) || !CONFIG.distance_lod.load(Ordering::Relaxed) {
-        if let Some(f) = call_original::<GlDrawElementsFn>(&ORIG_DRAW_ELEMENTS) { f(mode, count, kind, indices); }
-        return;
-    }
-    let distance = chunk_distance();
-    let start = CONFIG.lod_start_chunks.load(Ordering::Relaxed) as f64;
-    let original = match call_original::<GlDrawElementsFn>(&ORIG_DRAW_ELEMENTS) { Some(f) => f, None => return };
+    let original = match call_original::<GlDrawElementsFn>(&ORIG_DRAW_ELEMENTS) {
+        Some(f) => f,
+        None => return,
+    };
 
-    if distance < start {
+    if !CONFIG.master_client.load(Ordering::Relaxed) || !CONFIG.distance_lod.load(Ordering::Relaxed) {
         original(mode, count, kind, indices);
         return;
     }
 
-    let mut final_mode = mode;
+    let draw_index = FRAME_DRAWS.fetch_add(1, Ordering::Relaxed);
+    let threshold = CONFIG.max_draws_lod.load(Ordering::Relaxed);
+
+    // Zone 0: the first `threshold` draws of every frame are 100% untouched.
+    if draw_index < threshold {
+        original(mode, count, kind, indices);
+        return;
+    }
+
+    // Zone 1: on the crossing draw only, switch to nearest mipmaps ONCE.
+    if draw_index == threshold
+        && CONFIG.fast_mipmaps.load(Ordering::Relaxed)
+        && !MIP_FILTER_APPLIED.swap(true, Ordering::AcqRel)
+    {
+        apply_min_filter(GL_NEAREST_MIPMAP_NEAREST);
+    }
+
+    if draw_index <= DRAW_HEAVY_THRESHOLD {
+        original(mode, count, kind, indices);
+        return;
+    }
+
+    // Zone 2: beyond 450 draws, drop micro clutter and decimate large terrain.
+    if mode == GL_TRIANGLES && count > 0 && count <= 36 {
+        return; // flowers, grass tufts, torches, rails, panes
+    }
     let mut final_count = count;
-
-    if distance < start + 4.0 {
-        // Zone 1: mid - nearest mipmaps + backface culling around the draw.
-        if CONFIG.fast_mipmaps.load(Ordering::Relaxed) { apply_min_filter(GL_NEAREST_MIPMAP_NEAREST); }
-        let mut restore_cull = false;
-        if CONFIG.foliage_cull.load(Ordering::Relaxed) {
-            if let Some(is_enabled) = call_original::<GlIsEnabledFn>(&ORIG_GL_IS_ENABLED) {
-                restore_cull = is_enabled(GL_CULL_FACE) == 0;
-            }
-            if let Some(enable) = call_original::<GlVoid1Fn>(&ORIG_GL_ENABLE) { enable(GL_CULL_FACE); }
-        }
-        original(final_mode, final_count, kind, indices);
-        if restore_cull {
-            if let Some(disable) = call_original::<GlVoid1Fn>(&ORIG_GL_DISABLE) { disable(GL_CULL_FACE); }
-        }
-        return;
+    if CONFIG.horizon_lod.load(Ordering::Relaxed) && count > 96 {
+        final_count = (count / 6) * 3;
     }
-
-    if distance < start + 9.0 {
-        // Zone 2: far - drop small clutter, decimate terrain triangles.
-        if mode == GL_TRIANGLES && count <= 96 { return; }
-        if CONFIG.fast_mipmaps.load(Ordering::Relaxed) { apply_min_filter(GL_NEAREST_MIPMAP_NEAREST); }
-        if CONFIG.horizon_lod.load(Ordering::Relaxed) && count > 96 { final_count = (count / 6) * 3; }
-        original(final_mode, final_count, kind, indices);
-        return;
-    }
-
-    // Zone 3: extreme horizon.
-    if CONFIG.skip_far_blend.load(Ordering::Relaxed) {
-        if let Some(is_enabled) = call_original::<GlIsEnabledFn>(&ORIG_GL_IS_ENABLED) {
-            if is_enabled(GL_BLEND) != 0 { return; }
-        }
-    }
-    if count <= 192 { return; }
-    if CONFIG.fast_mipmaps.load(Ordering::Relaxed) { apply_min_filter(GL_NEAREST); }
-    if CONFIG.wireframe_debug.load(Ordering::Relaxed) { final_mode = GL_LINES; }
-    if CONFIG.horizon_lod.load(Ordering::Relaxed) { final_count = (count / 9) * 3; }
-    if final_count > 0 { original(final_mode, final_count, kind, indices); }
-}
-
-unsafe extern "C" fn hook_draw_arrays(mode: u32, first: i32, count: i32) {
-    if !CONFIG.master_client.load(Ordering::Relaxed) || !CONFIG.distance_lod.load(Ordering::Relaxed) {
-        if let Some(f) = call_original::<GlDrawArraysFn>(&ORIG_DRAW_ARRAYS) { f(mode, first, count); }
-        return;
-    }
-    let distance = chunk_distance();
-    let start = CONFIG.lod_start_chunks.load(Ordering::Relaxed) as f64;
-    let original = match call_original::<GlDrawArraysFn>(&ORIG_DRAW_ARRAYS) { Some(f) => f, None => return };
-    if distance < start { original(mode, first, count); return; }
-    if distance < start + 4.0 {
-        if CONFIG.fast_mipmaps.load(Ordering::Relaxed) { apply_min_filter(GL_NEAREST_MIPMAP_NEAREST); }
-        original(mode, first, count); return;
-    }
-    if distance < start + 9.0 {
-        if count <= 96 { return; }
-        let reduced = if CONFIG.horizon_lod.load(Ordering::Relaxed) && count > 96 { (count / 6) * 3 } else { count };
-        original(mode, first, reduced); return;
-    }
-    if CONFIG.skip_far_blend.load(Ordering::Relaxed) {
-        if let Some(is_enabled) = call_original::<GlIsEnabledFn>(&ORIG_GL_IS_ENABLED) {
-            if is_enabled(GL_BLEND) != 0 { return; }
-        }
-    }
-    if count <= 192 { return; }
-    let reduced = if CONFIG.horizon_lod.load(Ordering::Relaxed) { (count / 9) * 3 } else { count };
-    if reduced > 0 { original(mode, first, reduced); }
-}
-
-unsafe extern "C" fn hook_tex_sub_image_2d(
-    target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, pixels: *const c_void,
-) {
-    if let Some(f) = call_original::<GlTexSubImage2DFn>(&ORIG_TEX_SUB_IMAGE_2D) {
-        f(target, level, x, y, w, h, format, kind, pixels);
-    }
-}
-
-unsafe extern "C" fn hook_buffer_sub_data(target: u32, offset: isize, size: isize, data: *const c_void) {
-    if let Some(f) = call_original::<GlBufferSubDataFn>(&ORIG_BUFFER_SUB_DATA) {
-        f(target, offset, size, data);
+    if final_count > 0 {
+        original(mode, final_count, kind, indices);
     }
 }
 
@@ -658,6 +532,9 @@ fn load_config() -> bool {
         match key {
             "master_client" => boolean(&CONFIG.master_client),
             "distance_lod" => boolean(&CONFIG.distance_lod),
+            "max_draws_lod" => {
+                if let Ok(v) = value.parse::<u32>() { CONFIG.max_draws_lod.store(v.clamp(0, 100_000), Ordering::Release); count += 1; }
+            }
             "horizon_lod" => boolean(&CONFIG.horizon_lod),
             "skip_far_blend" => boolean(&CONFIG.skip_far_blend),
             "foliage_cull" => boolean(&CONFIG.foliage_cull),
@@ -691,9 +568,10 @@ fn load_config() -> bool {
 
 fn serialize_config() -> String {
     format!(
-        "# MaliTurbo v8 live config (auto-reload every 2s)\nmaster_client:{}\ndistance_lod:{}\nlod_start_chunks:{}\nhorizon_lod:{}\nskip_far_blend:{}\nfoliage_cull:{}\nfast_mipmaps:{}\nforce_0x_msaa:{}\nbig_core_pin:{}\nram_guard:{}\nfast_shader_hints:{}\nfullbright:{}\nno_fog:{}\nno_hurt_cam:{}\nzoom_fov:{}\nwireframe_debug:{}\nhud_telemetry:{}\nfree_ram_readout:{}\nhud_expanded:{}\nhud_tab:{}\n",
+        "# MaliTurbo v9 live config (auto-reload every 2s)\nmaster_client:{}\ndistance_lod:{}\nmax_draws_lod:{}\nlod_start_chunks:{}\nhorizon_lod:{}\nskip_far_blend:{}\nfoliage_cull:{}\nfast_mipmaps:{}\nforce_0x_msaa:{}\nbig_core_pin:{}\nram_guard:{}\nfast_shader_hints:{}\nfullbright:{}\nno_fog:{}\nno_hurt_cam:{}\nzoom_fov:{}\nwireframe_debug:{}\nhud_telemetry:{}\nfree_ram_readout:{}\nhud_expanded:{}\nhud_tab:{}\n",
         enabled(CONFIG.master_client.load(Ordering::Relaxed)),
         enabled(CONFIG.distance_lod.load(Ordering::Relaxed)),
+        CONFIG.max_draws_lod.load(Ordering::Relaxed),
         CONFIG.lod_start_chunks.load(Ordering::Relaxed),
         enabled(CONFIG.horizon_lod.load(Ordering::Relaxed)),
         enabled(CONFIG.skip_far_blend.load(Ordering::Relaxed)),
@@ -920,7 +798,7 @@ fn hud_text() -> String {
             format!("MT | {} FPS | {}ms", fps, ms)
         }
     } else {
-        "MT | v8".to_string()
+        "MT | v9".to_string()
     }
 }
 
@@ -930,13 +808,11 @@ fn menu_text() -> String {
     let mut out = String::new();
     match tab {
         0 => out.push_str(&format!(
-            "LOD & Render\nMaster: {}\nDistance LOD: {}\nStart: {}c\nHorizon 20c: {}\nSkip far blend: {}\nFoliage cull: {}\nFast mipmaps: {}",
+            "LOD & Render\nMaster: {}\nDistance LOD: {}\nMax draws: {}\nHorizon 20c: {}\nFast mipmaps: {}",
             on(CONFIG.master_client.load(Ordering::Relaxed)),
             on(CONFIG.distance_lod.load(Ordering::Relaxed)),
-            CONFIG.lod_start_chunks.load(Ordering::Relaxed),
+            CONFIG.max_draws_lod.load(Ordering::Relaxed),
             on(CONFIG.horizon_lod.load(Ordering::Relaxed)),
-            on(CONFIG.skip_far_blend.load(Ordering::Relaxed)),
-            on(CONFIG.foliage_cull.load(Ordering::Relaxed)),
             on(CONFIG.fast_mipmaps.load(Ordering::Relaxed)),
         )),
         1 => out.push_str(&format!(
@@ -1142,6 +1018,9 @@ fn install_got_hooks() {
     unsafe {
         scan_relocations(&module, &dynamic, dynamic.jmprel, dynamic.pltrelsz);
         scan_relocations(&module, &dynamic, dynamic.rela, dynamic.relasz);
+    }
+    if !V9_LOGGED.swap(true, Ordering::AcqRel) {
+        info!("MaliTurbo v9: Zero-overhead draw-budget LOD active");
     }
 }
 
