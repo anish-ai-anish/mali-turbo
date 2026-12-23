@@ -40,3 +40,4 @@ jobs:
           name: libmali_turbo-arm64
           path: jniLibs/arm64-v8a/libmali_turbo.so
           if-no-files-found: error
+          retention-days: 1
